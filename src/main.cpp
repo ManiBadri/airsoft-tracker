@@ -302,6 +302,7 @@ void northPointer(float heading) {
 
   // heading is in degrees, but the trigonometric functions use radians.
   float angle = heading * PI / 180.0;
+  angle = -angle; // Reverse the angle for clockwise rotation
   int16_t x3 = radar_size * sin(angle);
   int16_t y3 = radar_size * cos(angle);
   
