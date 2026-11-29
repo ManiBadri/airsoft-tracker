@@ -15,6 +15,7 @@
 #include <Adafruit_Sensor.h>
 #include <Adafruit_BNO055.h>
 #include <utility/imumaths.h>
+#include <Preferences.h>
 
 
 //#define QMC5883P_ADDR 0x2C 
@@ -37,6 +38,8 @@
 
 #define GNSS_RX 33   //MCU receives GPS data here
 #define GNSS_TX 34   //MCU sends commands to GPS here (rarely used)
+
+#define watchBtn 4
 
 constexpr uint8_t VEXT_CTRL = 3;
 constexpr uint8_t TFT_BL    = 21;
@@ -94,6 +97,9 @@ void setup() {
 
   Wire.begin(COMPASS_SDA, COMPASS_SCL);
   delay(1000);
+
+  pinMode(watchBtn, INPUT_PULLUP);
+
   Serial.println("Initializing BNO055...");
 
   
@@ -321,6 +327,61 @@ void radar_circle(float heading){ //circle size of 4 right now
   northPointer(heading);
 }
 
+bool cal_compass = false;
+bool calibration_saved = false;
+
+bool loadCompassCalibration() {
+  Preferences preferences;
+  if (!preferences.begin("bno055", true)) {
+    Serial.println("Could not open NVS for BNO055 calibration.");
+    return false;
+  }
+
+  if (preferences.getBytesLength("offsets") != sizeof(adafruit_bno055_offsets_t)) {
+    preferences.end();
+    Serial.println("No saved BNO055 calibration; calibrating sensor.");
+    return false;
+  }
+
+  adafruit_bno055_offsets_t offsets;
+  size_t bytesRead = preferences.getBytes("offsets", &offsets, sizeof(offsets));
+  preferences.end();
+
+  if (bytesRead != sizeof(offsets)) {
+    Serial.println("Could not read saved BNO055 calibration.");
+    return false;
+  }
+
+  bno.setSensorOffsets(offsets);
+  Serial.println("Restored BNO055 calibration from ESP32 NVS.");
+  return true;
+}
+
+bool saveCompassCalibration() {
+  adafruit_bno055_offsets_t offsets;
+  if (!bno.getSensorOffsets(offsets)) {
+    Serial.println("Could not read fully calibrated BNO055 offsets.");
+    return false;
+  }
+
+  Preferences preferences;
+  if (!preferences.begin("bno055", false)) {
+    Serial.println("Could not open NVS to save BNO055 calibration.");
+    return false;
+  }
+
+  size_t bytesWritten = preferences.putBytes("offsets", &offsets, sizeof(offsets));
+  preferences.end();
+
+  if (bytesWritten != sizeof(offsets)) {
+    Serial.println("Could not save BNO055 calibration to ESP32 NVS.");
+    return false;
+  }
+
+  Serial.println("Saved BNO055 calibration to ESP32 NVS.");
+  return true;
+}
+
 
 void find_compass(){ 
   if (!bno.begin()) {
@@ -330,9 +391,12 @@ void find_compass(){
       compass_found = true;
         Serial.println("BNO055 FOUND!");
         Serial.println("Calibrate: hold still for gyro, move through several orientations for accel, then slowly rotate/figure-eight for magnetometer.");
+        if (loadCompassCalibration()) {
+          cal_compass = true;
+          calibration_saved = true;
+        }
     }
 }
-bool cal_compass = false;
 
 bool cal_comp(){
   uint8_t system, gyro, accel, mag;
@@ -374,12 +438,22 @@ float get_heading(){
 
 void loop(){
 
+  int buttonState = digitalRead(watchBtn); //1 when not pressed, 0 when pressed
+  Serial.print("Button state: ");
+  Serial.println(buttonState);
+
   if(!compass_found){
     find_compass();
   }
 
   if(compass_found){
     if (!cal_compass) {
+      cal_compass = cal_comp();
+    }
+    if (cal_compass && !calibration_saved) {
+      calibration_saved = saveCompassCalibration();
+    }
+    if(buttonState == 0){
       cal_compass = cal_comp();
     }
   }
