@@ -57,9 +57,29 @@ TinyGPSPlus gps;
 //compass object
 Adafruit_BNO055 bno = Adafruit_BNO055(55, 0x29); //actually 29
 
-//screen meassurements
-int SCREEN_WIDTH = 160;
-int SCREEN_HEIGHT = 80;
+// Display dimensions used to position the header and radar UI.
+constexpr int16_t SCREEN_WIDTH = 160;
+constexpr int16_t SCREEN_HEIGHT = 80;
+
+// Increase RADAR_RADIUS to enlarge the compass circle; keep it at 28 or less to fit this display.
+constexpr int16_t RADAR_RADIUS = 28;
+// These coordinates keep the radar centered below the top status row.
+constexpr int16_t RADAR_CENTER_X = SCREEN_WIDTH / 2;
+constexpr int16_t RADAR_CENTER_Y = 42;
+// Shorten this value to leave a gap between the pointer tip and the radar circle.
+constexpr int16_t RADAR_POINTER_LENGTH = RADAR_RADIUS - 2;
+// Compensates for the compass sensor facing backward relative to the watch; adjust if its mounting differs.
+constexpr float COMPASS_MOUNTING_OFFSET_DEGREES = 0;
+// Position and size of the compact direction/status label beside the radar.
+constexpr int16_t DIRECTION_X = 2;
+constexpr int16_t DIRECTION_Y = 24;
+constexpr int16_t DIRECTION_WIDTH = 44;
+constexpr int16_t DIRECTION_HEIGHT = 10;
+// Position and size of the small receive-age indicator in the lower-left corner.
+constexpr int16_t RX_STATUS_X = 2;
+constexpr int16_t RX_STATUS_Y = 72;
+constexpr int16_t RX_STATUS_WIDTH = 44;
+constexpr int16_t RX_STATUS_HEIGHT = 8;
 
 //each board name
 #define DEVICE_NAME "NodeA"
@@ -69,9 +89,8 @@ void onReceive() { receivedFlag = true; }
 
 unsigned long lastSend = 0;
 unsigned long lastReceivedMillis = 0;
-unsigned long down_time = 0;
+unsigned long down_time = 0; // Seconds since the most recent valid packet, shown in the small RX indicator.
 const unsigned long sendInterval = 5000; //time between each transmission (in milliseconds)
-String lastMsg = "waiting...";
 const unsigned long calibration_time = 30000;
 
 bool compass_found = false;
@@ -137,10 +156,6 @@ void setup() {
 
   radio.setDio1Action(onReceive);
   radio.startReceive();
-
-  tft.setCursor(5, 20);
-  tft.setTextColor(ST77XX_GREEN);
-  tft.println("Radio OK");
 
   // Run once in setup(), after your Wire/crypto init:
   uint8_t testNonce[16];
@@ -249,22 +264,18 @@ bool isValidPayload(const String& payload) {
 }
 
 void arrowDraw(double myLat, double otherLat, double myLng, double otherLng, bool error) {
-  const int16_t x = 90;
-  const int16_t y = 40;
-  const uint16_t w = 70;
-  const uint16_t h = 16;
-
-  tft.fillRect(x, y, w, h, ST77XX_BLACK);
-  tft.setCursor(x, y);
+  // Keep the relative direction in the left-side margin so it never covers the enlarged radar.
+  tft.fillRect(DIRECTION_X, DIRECTION_Y, DIRECTION_WIDTH, DIRECTION_HEIGHT, ST77XX_BLACK);
+  tft.setCursor(DIRECTION_X, DIRECTION_Y);
   tft.setTextColor(ST77XX_WHITE);
 
   if (!gps.location.isValid()) {
-    tft.print("No fix");
+    tft.print("No GPS");
     return;
   }
 
   if(error) {
-    tft.print("Not Found");
+    tft.print("No GPS");
     return;
   }
 
@@ -299,30 +310,40 @@ int16_t yMin = 32767, yMax = -32768;
 int16_t x_offset = 0, y_offset = 0;
 
 
-int16_t radar_size = 6;
-int16_t arrowx = SCREEN_WIDTH / 2;
-int16_t arrowy = SCREEN_HEIGHT - radar_size - 1;
-
 void northPointer(float heading) {
   if (heading == -1) return;
 
   // heading is in degrees, but the trigonometric functions use radians.
   float angle = heading * PI / 180.0;
   angle = -angle; // Reverse the angle for clockwise rotation
-  int16_t x3 = radar_size * sin(angle);
-  int16_t y3 = radar_size * cos(angle);
-  
-  //start x and y, end x and y, color
-  tft.drawLine(arrowx, arrowy, arrowx + x3, arrowy - y3, ST77XX_WHITE);
+  int16_t x3 = RADAR_POINTER_LENGTH * sin(angle);
+  int16_t y3 = RADAR_POINTER_LENGTH * cos(angle);
+  int16_t tipX = RADAR_CENTER_X + x3;
+  int16_t tipY = RADAR_CENTER_Y - y3;
 
+  // Keep the last rendered endpoint so unchanged pointer pixels are not redrawn.
+  static bool pointerDrawn = false;
+  static int16_t previousTipX = 0;
+  static int16_t previousTipY = 0;
+  if (pointerDrawn && tipX == previousTipX && tipY == previousTipY) return;
 
+  // Erase only the old pointer, then draw the new one; the circle stays untouched.
+  if (pointerDrawn) {
+    tft.drawLine(RADAR_CENTER_X, RADAR_CENTER_Y, previousTipX, previousTipY, ST77XX_BLACK);
+  }
+  tft.drawLine(RADAR_CENTER_X, RADAR_CENTER_Y, tipX, tipY, ST77XX_WHITE);
+  previousTipX = tipX;
+  previousTipY = tipY;
+  pointerDrawn = true;
 }
 
-void radar_circle(float heading){ //circle size of 4 right now
-  // Remove the previous pointer before drawing it at its new angle.
-  tft.fillRect(arrowx - radar_size - 1, arrowy - radar_size - 1, radar_size * 2 + 3, radar_size * 2 + 3, ST77XX_BLACK);
-  tft.setTextColor(ST77XX_WHITE);
-  tft.drawCircle(arrowx, arrowy, radar_size, ST77XX_WHITE);
+void radar_circle(float heading){
+  // Draw the static radar ring once; subsequent calls update only the pointer.
+  static bool circleDrawn = false;
+  if (!circleDrawn) {
+    tft.drawCircle(RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_RADIUS, ST77XX_WHITE);
+    circleDrawn = true;
+  }
 
   northPointer(heading);
 }
@@ -439,8 +460,7 @@ float get_heading(){
 void loop(){
 
   int buttonState = digitalRead(watchBtn); //1 when not pressed, 0 when pressed
-  Serial.print("Button state: ");
-  Serial.println(buttonState);
+
 
   if(!compass_found){
     find_compass();
@@ -459,17 +479,50 @@ void loop(){
   }
 
 
-  delay(3000);
+  if(cal_compass == true){
+    static unsigned long lastCompassCheck = 0;
+    if (millis() - lastCompassCheck > 50) { 
+      lastCompassCheck = millis();
+
+      if (compass_found) {
+        float heading = get_heading();
+        // Correct only the radar bearing; Serial continues to show the raw sensor heading.
+        float radarHeading = heading + COMPASS_MOUNTING_OFFSET_DEGREES;
+        if (radarHeading >= 360.0f) radarHeading -= 360.0f;
+        radar_circle(radarHeading);
+      }
+    
+    }
+  }
+
+
+  //delay(3000);
 
   down_time = (millis() - lastReceivedMillis) / 1000;
-  
-  tft.setCursor(5, 70);
-  tft.fillRect(5, 70, 45, 10, ST77XX_BLACK);
-  tft.setTextColor(ST77XX_RED);
-  tft.println(down_time);
+
+  // Redraw the RX label only when its displayed state or age changes.
+  const bool hasReceivedPacket = lastReceivedMillis != 0;
+  static bool rxStatusDrawn = false;
+  static bool displayedHasReceivedPacket = false;
+  static unsigned long displayedRxAge = 0;
+  if (!rxStatusDrawn || hasReceivedPacket != displayedHasReceivedPacket ||
+      (hasReceivedPacket && down_time != displayedRxAge)) {
+    tft.fillRect(RX_STATUS_X, RX_STATUS_Y, RX_STATUS_WIDTH, RX_STATUS_HEIGHT, ST77XX_BLACK);
+    tft.setCursor(RX_STATUS_X, RX_STATUS_Y);
+    tft.setTextColor(ST77XX_WHITE);
+    if (hasReceivedPacket) {
+      tft.print("RX ");
+      tft.print(down_time);
+      tft.print("s");
+    } else {
+      tft.print("RX --");
+    }
+    displayedHasReceivedPacket = hasReceivedPacket;
+    displayedRxAge = down_time;
+    rxStatusDrawn = true;
+  }
 
   if (receivedFlag) {
-    tft.fillRect(5, 40, 150, 30, ST77XX_BLACK);
     receivedFlag = false;
     String packet;
     int state = radio.readData(packet);
@@ -492,7 +545,6 @@ void loop(){
         if (!isValidPayload(str)) {
           Serial.println("Decrypt failed; check that both devices use the same teamKey");
         } else {
-          lastMsg = str;
           lastReceivedMillis = millis();
 
           if (gps.location.isValid()) {
@@ -520,19 +572,15 @@ void loop(){
     int satCount = gps.satellites.value();
     bool hasFix = gps.location.isValid();
 
-    String satStr = "Sats: " + String(satCount);
-    if (hasFix) {
-      satStr += " OK";
-    } else {
-      satStr += " ...";
-    }
+    // Compact satellite/fix indicator; edit this label to change the top-right status text.
+    String satStr = "S:" + String(satCount) + (hasFix ? "+" : "-");
 
     int16_t x1, y1;
     uint16_t textW, textH;
     tft.setTextSize(1);
     tft.getTextBounds(satStr, 0, 0, &x1, &y1, &textW, &textH);
 
-    int satX = 160 - textW - 5;
+    int satX = SCREEN_WIDTH - textW - 3; // Right-align the satellite indicator in the top row.
     int satY = 0;
     tft.fillRect(satX - 2, satY, textW + 4, textH + 2, ST77XX_BLACK);
 
@@ -573,27 +621,8 @@ void loop(){
   }
   
 
-  if(cal_compass == true){
-    static unsigned long lastCompassCheck = 0;
-    if (millis() - lastCompassCheck > 200) { 
-      lastCompassCheck = millis();
-
-      if (compass_found) {
-        float heading = get_heading();
-        radar_circle(heading);
-      }
-    
-    }
-  }
 
 
-  //Display Update
-  //tft.fillRect(5, 40, 150, 30, ST77XX_BLACK);
-  tft.setCursor(5, 40);
-  tft.setTextColor(ST77XX_WHITE);
-  tft.println("Last RX:");
-  tft.setCursor(5, 50);
-  tft.setTextColor(ST77XX_RED);
-  tft.println(lastMsg);
+
 }
   
