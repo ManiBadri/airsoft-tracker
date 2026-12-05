@@ -16,7 +16,7 @@ packets are encrypted using AES-128-CTR so different teams and squads do not rea
 as of right now you can pair watches and be in same team by creating a secrets.h in the include folder and adding a  16-byte AES-128 key shared by all devices on your team.
     #pragma once
    // 16-byte AES-128 key shared by all devices on your team
-   static const uint8_t TEAM_KEY[16] = { /* your 16 bytes here */ };
+   static const uint8_t teamKey[16] = { /* your 16 bytes here */ };
 
 Hardware
     Heltec Wireless Tracker V1.1

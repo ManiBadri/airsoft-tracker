@@ -7,7 +7,7 @@
 void aesCtrCrypt(uint8_t *data, size_t len, uint8_t nonceCounter[16]) {
   mbedtls_aes_context aes;
   mbedtls_aes_init(&aes);
-  mbedtls_aes_setkey_enc(&aes, TEAM_KEY, 128);
+  mbedtls_aes_setkey_enc(&aes, teamKey, 128);
 
   size_t ncOffset = 0;
   uint8_t streamBlock[16];

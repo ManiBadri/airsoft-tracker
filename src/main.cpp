@@ -16,6 +16,7 @@
 #include <Adafruit_BNO055.h>
 #include <utility/imumaths.h>
 #include <Preferences.h>
+#include "theme.h"
 
 
 //#define QMC5883P_ADDR 0x2C 
@@ -86,6 +87,18 @@ constexpr int16_t RX_STATUS_HEIGHT = 8;
 
 volatile bool receivedFlag = false;
 void onReceive() { receivedFlag = true; }
+volatile bool transmitDoneFlag = false;
+bool transmitting = false;
+void onTransmitDone() { transmitDoneFlag = true; }
+
+void startListening() {
+  radio.setPacketReceivedAction(onReceive);
+  int16_t state = radio.startReceive();
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print("Radio receive start failed, code: ");
+    Serial.println(state);
+  }
+}
 
 unsigned long lastSend = 0;
 unsigned long lastReceivedMillis = 0;
@@ -94,7 +107,10 @@ const unsigned long sendInterval = 5000; //time between each transmission (in mi
 const unsigned long calibration_time = 30000;
 
 bool compass_found = false;
-
+bool lightThemeEnabled = false;
+bool themeRedrawPending = false;
+ThemeColors activeTheme = DARK_THEME;
+String lastDirection;
 
 
 void setup() {
@@ -135,10 +151,10 @@ void setup() {
   tft.initR(INITR_MINI160x80_PLUGIN);
   tft.invertDisplay(false);
   tft.setRotation(1);
-  tft.fillScreen(ST77XX_BLACK);
+  tft.fillScreen(activeTheme.backgroundColor);
   tft.setTextSize(1);
   tft.setCursor(5, 0);
-  tft.setTextColor(ST77XX_WHITE);
+  tft.setTextColor(activeTheme.textColor);
   tft.println(DEVICE_NAME);
 
   //Radio ---
@@ -154,8 +170,7 @@ void setup() {
     while (true) delay(1000);
   }
 
-  radio.setDio1Action(onReceive);
-  radio.startReceive();
+  startListening();
 
   // Run once in setup(), after your Wire/crypto init:
   uint8_t testNonce[16];
@@ -263,45 +278,33 @@ bool isValidPayload(const String& payload) {
       && payload.indexOf(':', secondColon + 1) < 0;
 }
 
-void arrowDraw(double myLat, double otherLat, double myLng, double otherLng, bool error) {
+void drawDirectionLabel(const String& direction, const ThemeColors& colors) {
   // Keep the relative direction in the left-side margin so it never covers the enlarged radar.
-  tft.fillRect(DIRECTION_X, DIRECTION_Y, DIRECTION_WIDTH, DIRECTION_HEIGHT, ST77XX_BLACK);
+  tft.fillRect(DIRECTION_X, DIRECTION_Y, DIRECTION_WIDTH, DIRECTION_HEIGHT, colors.backgroundColor);
   tft.setCursor(DIRECTION_X, DIRECTION_Y);
-  tft.setTextColor(ST77XX_WHITE);
+  tft.setTextColor(colors.textColor);
+  tft.print(direction);
+}
 
-  if (!gps.location.isValid()) {
-    tft.print("No GPS");
-    return;
-  }
-
-  if(error) {
-    tft.print("No GPS");
-    return;
-  }
-
-  double latDiff = otherLat - myLat;
-  double lngDiff = otherLng - myLng;
-  if (latDiff > 0.000005) { //was 0.0005
-    if(lngDiff > 0.000005) {
-      tft.print("NE");
-    } else {
-      tft.print("NW");
-    }
-  } else if (latDiff < -0.000005) {
-    if(lngDiff > 0.000005) {
-      tft.print("SE");
-    } else {
-      tft.print("SW");
-    }
-  } else {
-    if(lngDiff > 0.000005) {
-      tft.print("E");
+void arrowDraw(double myLat, double otherLat, double myLng, double otherLng, bool error, const ThemeColors& colors) {
+  lastDirection = "No GPS";
+  if (gps.location.isValid() && !error) {
+    double latDiff = otherLat - myLat;
+    double lngDiff = otherLng - myLng;
+    if (latDiff > 0.000005) {
+      lastDirection = lngDiff > 0.000005 ? "NE" : "NW";
+    } else if (latDiff < -0.000005) {
+      lastDirection = lngDiff > 0.000005 ? "SE" : "SW";
+    } else if (lngDiff > 0.000005) {
+      lastDirection = "E";
     } else if (lngDiff < -0.000005) {
-      tft.print("W");
+      lastDirection = "W";
     } else {
-    tft.print("Same");
+      lastDirection = "Same";
     }
   }
+
+  drawDirectionLabel(lastDirection, colors);
 }
 
 int16_t xMin = 32767, xMax = -32768;
@@ -310,7 +313,7 @@ int16_t yMin = 32767, yMax = -32768;
 int16_t x_offset = 0, y_offset = 0;
 
 
-void northPointer(float heading) {
+void northPointer(float heading, const ThemeColors& colors) {
   if (heading == -1) return;
 
   // heading is in degrees, but the trigonometric functions use radians.
@@ -325,27 +328,52 @@ void northPointer(float heading) {
   static bool pointerDrawn = false;
   static int16_t previousTipX = 0;
   static int16_t previousTipY = 0;
-  if (pointerDrawn && tipX == previousTipX && tipY == previousTipY) return;
+  static uint16_t previousBackgroundColor = 0;
+  static uint16_t previousTextColor = 0;
+  bool colorsChanged = previousBackgroundColor != colors.backgroundColor
+      || previousTextColor != colors.textColor;
+  tft.setTextSize(4);
+  if (pointerDrawn && tipX == previousTipX && tipY == previousTipY && !colorsChanged) return;
 
   // Erase only the old pointer, then draw the new one; the circle stays untouched.
   if (pointerDrawn) {
-    tft.drawLine(RADAR_CENTER_X, RADAR_CENTER_Y, previousTipX, previousTipY, ST77XX_BLACK);
+    tft.drawLine(RADAR_CENTER_X, RADAR_CENTER_Y, previousTipX, previousTipY, colors.backgroundColor);
   }
-  tft.drawLine(RADAR_CENTER_X, RADAR_CENTER_Y, tipX, tipY, ST77XX_WHITE);
+  tft.drawLine(RADAR_CENTER_X, RADAR_CENTER_Y, tipX, tipY, colors.textColor);
   previousTipX = tipX;
   previousTipY = tipY;
+  previousBackgroundColor = colors.backgroundColor;
+  previousTextColor = colors.textColor;
   pointerDrawn = true;
+  tft.setTextSize(1);
 }
 
-void radar_circle(float heading){
+void radar_circle(float heading, const ThemeColors& colors) {
   // Draw the static radar ring once; subsequent calls update only the pointer.
   static bool circleDrawn = false;
-  if (!circleDrawn) {
-    tft.drawCircle(RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_RADIUS, ST77XX_WHITE);
+  static uint16_t previousCircleColor = 0;
+  if (!circleDrawn || previousCircleColor != colors.textColor) {
+    tft.drawCircle(RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_RADIUS, colors.textColor);
     circleDrawn = true;
+    previousCircleColor = colors.textColor;
   }
 
-  northPointer(heading);
+  northPointer(heading, colors);
+}
+
+void toggleTheme() {
+  lightThemeEnabled = !lightThemeEnabled;
+  activeTheme = lightThemeEnabled ? LIGHT_THEME : DARK_THEME;
+
+  tft.fillScreen(activeTheme.backgroundColor);
+  tft.setTextSize(1);
+  tft.setCursor(5, 0);
+  tft.setTextColor(activeTheme.textColor);
+  tft.println(DEVICE_NAME);
+  drawDirectionLabel(lastDirection, activeTheme);
+
+  themeRedrawPending = true;
+  Serial.println(lightThemeEnabled ? "Light theme enabled." : "Dark theme enabled.");
 }
 
 bool cal_compass = false;
@@ -403,23 +431,40 @@ bool saveCompassCalibration() {
   return true;
 }
 
+bool clearSavedCompassCalibration() {
+  Preferences preferences;
+  if (!preferences.begin("bno055", false)) {
+    Serial.println("Could not open NVS to clear BNO055 calibration.");
+    return false;
+  }
+
+  bool removed = !preferences.isKey("offsets") || preferences.remove("offsets");
+  preferences.end();
+
+  if (!removed) {
+    Serial.println("Could not clear saved BNO055 calibration.");
+    return false;
+  }
+
+  return true;
+}
 
 void find_compass(){ 
   if (!bno.begin()) {
         Serial.println("BNO055 NOT FOUND!");
         compass_found = false;
+        cal_compass = false;
+        calibration_saved = false;
     } else {
       compass_found = true;
         Serial.println("BNO055 FOUND!");
         Serial.println("Calibrate: hold still for gyro, move through several orientations for accel, then slowly rotate/figure-eight for magnetometer.");
-        if (loadCompassCalibration()) {
-          cal_compass = true;
-          calibration_saved = true;
-        }
+        cal_compass = loadCompassCalibration();
+        calibration_saved = cal_compass;
     }
 }
 
-bool cal_comp(){
+void updateCompassCalibration(){
   uint8_t system, gyro, accel, mag;
   bno.getCalibration(&system, &gyro, &accel, &mag);
 
@@ -438,11 +483,11 @@ bool cal_comp(){
   }
 
   if (system == 3 && gyro == 3 && accel == 3 && mag == 3) {
-    Serial.println("BNO055 calibration complete.");
-    return true;
+    if (!cal_compass) {
+      Serial.println("BNO055 calibration complete.");
+      cal_compass = true;
+    }
   }
-
-  return false;
 }
 
 
@@ -457,9 +502,34 @@ float get_heading(){
   return heading;
 }
 
+const unsigned long HOLD_TIME_MS = 2000; // 2 seconds hold threshold
+
+unsigned long pressStartTime = 0;
+bool isPressing = false;
+bool holdTriggered = false;
+
+
 void loop(){
 
   int buttonState = digitalRead(watchBtn); //1 when not pressed, 0 when pressed
+
+  if (transmitting && transmitDoneFlag) {
+    transmitDoneFlag = false;
+    int16_t state = radio.finishTransmit();
+    transmitting = false;
+    if (state != RADIOLIB_ERR_NONE) {
+      Serial.print("Radio transmit finish failed, code: ");
+      Serial.println(state);
+    }
+    startListening();
+  }
+
+
+  if (buttonState == LOW && !isPressing) {
+    isPressing = true;
+    pressStartTime = millis();
+    holdTriggered = false;
+  }
 
 
   if(!compass_found){
@@ -468,13 +538,30 @@ void loop(){
 
   if(compass_found){
     if (!cal_compass) {
-      cal_compass = cal_comp();
+      updateCompassCalibration();
     }
     if (cal_compass && !calibration_saved) {
       calibration_saved = saveCompassCalibration();
     }
-    if(buttonState == 0){
-      cal_compass = cal_comp();
+    if (buttonState == LOW && isPressing && !holdTriggered &&
+        millis() - pressStartTime >= HOLD_TIME_MS) {
+      holdTriggered = true;
+      Serial.println("Button held for 2 seconds; restarting compass calibration.");
+      if (clearSavedCompassCalibration()) {
+        cal_compass = false;
+        calibration_saved = false;
+        find_compass();
+      }
+    }
+  }
+
+  if (buttonState == HIGH && isPressing) {
+    isPressing = false;
+
+    //Check if it was just a short press
+    if (!holdTriggered && (millis() - pressStartTime > 50)) { // 50ms debounce
+      Serial.println("Short press detected!");
+      toggleTheme();
     }
   }
 
@@ -489,7 +576,7 @@ void loop(){
         // Correct only the radar bearing; Serial continues to show the raw sensor heading.
         float radarHeading = heading + COMPASS_MOUNTING_OFFSET_DEGREES;
         if (radarHeading >= 360.0f) radarHeading -= 360.0f;
-        radar_circle(radarHeading);
+        radar_circle(radarHeading, activeTheme);
       }
     
     }
@@ -505,11 +592,11 @@ void loop(){
   static bool rxStatusDrawn = false;
   static bool displayedHasReceivedPacket = false;
   static unsigned long displayedRxAge = 0;
-  if (!rxStatusDrawn || hasReceivedPacket != displayedHasReceivedPacket ||
+  if (themeRedrawPending || !rxStatusDrawn || hasReceivedPacket != displayedHasReceivedPacket ||
       (hasReceivedPacket && down_time != displayedRxAge)) {
-    tft.fillRect(RX_STATUS_X, RX_STATUS_Y, RX_STATUS_WIDTH, RX_STATUS_HEIGHT, ST77XX_BLACK);
+    tft.fillRect(RX_STATUS_X, RX_STATUS_Y, RX_STATUS_WIDTH, RX_STATUS_HEIGHT, activeTheme.backgroundColor);
     tft.setCursor(RX_STATUS_X, RX_STATUS_Y);
-    tft.setTextColor(ST77XX_WHITE);
+    tft.setTextColor(activeTheme.textColor);
     if (hasReceivedPacket) {
       tft.print("RX ");
       tft.print(down_time);
@@ -550,14 +637,14 @@ void loop(){
           if (gps.location.isValid()) {
             Player player = handleReceivedData(str);
             Serial.print("Received from: " + player.name + " | " + String(player.lat, 6) + ", " + String(player.lng, 6));
-            arrowDraw(gps.location.lat(), player.lat, gps.location.lng(), player.lng, false);
+            arrowDraw(gps.location.lat(), player.lat, gps.location.lng(), player.lng, false, activeTheme);
           } else {
-            arrowDraw(0.0, 0.0, 0.0, 0.0, true);
+            arrowDraw(0.0, 0.0, 0.0, 0.0, true, activeTheme);
           }
         }
       }
     }
-    radio.startReceive(); //go back to listening
+    startListening(); //go back to listening
   }
 
   while (gpsSerial.available() > 0) {
@@ -566,7 +653,7 @@ void loop(){
 
   //SAT DEBUG AND INFO
   static unsigned long lastSatDisplay = 0;
-  if (millis() - lastSatDisplay > 1000) {
+  if (themeRedrawPending || millis() - lastSatDisplay > 1000) {
     lastSatDisplay = millis();
 
     int satCount = gps.satellites.value();
@@ -582,7 +669,7 @@ void loop(){
 
     int satX = SCREEN_WIDTH - textW - 3; // Right-align the satellite indicator in the top row.
     int satY = 0;
-    tft.fillRect(satX - 2, satY, textW + 4, textH + 2, ST77XX_BLACK);
+    tft.fillRect(satX - 2, satY, textW + 4, textH + 2, activeTheme.backgroundColor);
 
     tft.setCursor(satX, satY);
 
@@ -590,9 +677,10 @@ void loop(){
     tft.setTextColor(hasFix ? ST77XX_GREEN : ST77XX_RED);
     tft.println(satStr);
   }
+  themeRedrawPending = false;
 
   //Periodically transmit
-  if (millis() - lastSend > sendInterval) {
+  if (!transmitting && !receivedFlag && millis() - lastSend > sendInterval) {
 
     lastSend = millis();
 
@@ -614,10 +702,16 @@ void loop(){
 
     Serial.print("Sending: ");
     Serial.println(message);
-    radio.transmit(message);  
-
-    receivedFlag = false; //clear flag to avoid reading our own message
-    radio.startReceive(); //resume listening
+    transmitDoneFlag = false;
+    radio.setPacketSentAction(onTransmitDone);
+    transmitting = true;
+    int16_t state = radio.startTransmit(message);
+    if (state != RADIOLIB_ERR_NONE) {
+      transmitting = false;
+      Serial.print("Radio transmit start failed, code: ");
+      Serial.println(state);
+      startListening();
+    }
   }
   
 
